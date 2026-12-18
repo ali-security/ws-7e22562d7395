@@ -96,6 +96,64 @@ describe('WebSocketServer', () => {
           wss.close(done);
         });
       });
+
+      it('honors the `maxPendingAutoPongs` option', (done) => {
+        const maxPendingAutoPongs = 30;
+        let serverClientTerminateCalled = false;
+
+        const wss = new WebSocket.Server(
+          { port: 0, maxPendingAutoPongs },
+          () => {
+            const ws = new WebSocket(`ws://localhost:${wss.address().port}`);
+
+            ws.on('open', () => {
+              ws._socket.pause();
+
+              const data = Buffer.alloc(125);
+              let count = 0;
+
+              function ping(err) {
+                if (err) {
+                  ws._socket.resume();
+                  return;
+                }
+
+                //
+                // Periodically yield to the event loop. On Node.js 8 on
+                // Windows the write callbacks keep running on
+                // `process.nextTick()`, so an unbroken `ws.ping()` loop would
+                // starve I/O and hang the test.
+                //
+                ws.ping(data, (e) => {
+                  if (++count % 1024 === 0) setImmediate(ping, e);
+                  else ping(e);
+                });
+              }
+
+              ping();
+            });
+
+            ws.on('close', (code) => {
+              assert.ok(serverClientTerminateCalled);
+              assert.strictEqual(code, 1006);
+              wss.close(done);
+            });
+          }
+        );
+
+        wss.on('connection', (ws) => {
+          assert.strictEqual(ws._maxPendingAutoPongs, maxPendingAutoPongs);
+
+          const original = ws.terminate;
+
+          ws.terminate = () => {
+            assert.strictEqual(ws._pendingAutoPongs, maxPendingAutoPongs);
+            serverClientTerminateCalled = true;
+            ws.terminate = original;
+            ws.terminate();
+          };
+        });
+      });
     });
 
     it('emits an error if http server bind fails', (done) => {

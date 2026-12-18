@@ -99,6 +99,61 @@ describe('WebSocket', () => {
           /^RangeError: Unsupported protocol version: 1000 \(supported versions: 8, 13\)$/
         );
       });
+
+      it('honors the `maxPendingAutoPongs` option', (done) => {
+        const maxPendingAutoPongs = 30;
+        let clientTerminateCalled = false;
+
+        const wss = new WebSocket.Server({ port: 0 }, () => {
+          const ws = new WebSocket(`ws://localhost:${wss.address().port}`, {
+            maxPendingAutoPongs
+          });
+
+          assert.strictEqual(ws._maxPendingAutoPongs, maxPendingAutoPongs);
+
+          const original = ws.terminate;
+
+          ws.terminate = () => {
+            assert.strictEqual(ws._pendingAutoPongs, maxPendingAutoPongs);
+            clientTerminateCalled = true;
+            ws.terminate = original;
+            ws.terminate();
+          };
+        });
+
+        wss.on('connection', (ws) => {
+          ws._socket.pause();
+
+          const data = Buffer.alloc(125);
+          let count = 0;
+
+          function ping(err) {
+            if (err) {
+              ws._socket.resume();
+              return;
+            }
+
+            //
+            // Periodically yield to the event loop. On Node.js 8 on
+            // Windows the write callbacks keep running on
+            // `process.nextTick()`, so an unbroken `ws.ping()` loop would
+            // starve I/O and hang the test.
+            //
+            ws.ping(data, (e) => {
+              if (++count % 1024 === 0) setImmediate(ping, e);
+              else ping(e);
+            });
+          }
+
+          ping();
+
+          ws.on('close', (code) => {
+            assert.ok(clientTerminateCalled);
+            assert.strictEqual(code, 1006);
+            wss.close(done);
+          });
+        });
+      });
     });
   });
 
