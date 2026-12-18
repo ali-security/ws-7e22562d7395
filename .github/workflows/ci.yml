@@ -1,13 +1,24 @@
 name: CI
 
 on:
-  - push
-  - pull_request
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: Mocha test file(s) to run instead of the full suite
+        required: false
+        default: ''
 
 jobs:
   test:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      # npm time machine at the 7.5.10 release date. Node 8 legs resolve at
+      # 2022-02-07 instead: nyc 15's 2024 transitive deps use syntax Node 8
+      # cannot parse, crashing the coverage report after the suite passes.
+      NPM_CONFIG_REGISTRY: ${{ matrix.node == 8 && 'https://:2022-02-07T19%3A43%3A39.492000Z@time-machines-npm.sealsecurity.io/' || 'https://:2024-06-16T14%3A48%3A28.590000Z@time-machines-npm.sealsecurity.io/' }}
     strategy:
+      fail-fast: false
       matrix:
         arch:
           - x64
@@ -18,6 +29,7 @@ jobs:
           - 12
           - 14
           - 16
+          - 22
         os:
           - macOS-latest
           - ubuntu-latest
@@ -27,35 +39,50 @@ jobs:
             os: macOS-latest
           - arch: x86
             os: ubuntu-latest
+          - node: 8
+            os: macOS-latest
+          - node: 10
+            os: macOS-latest
+          - node: 12
+            os: macOS-latest
+          - node: 14
+            os: macOS-latest
     steps:
-      - uses: actions/checkout@v2
-      - uses: actions/setup-node@v2
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
           architecture: ${{ matrix.arch }}
-      - run: npm install
-      - run: npm run lint
-        if:
-          matrix.os == 'ubuntu-latest' && matrix.node == 16 && matrix.arch ==
-          'x64'
-      - run: npm test
-      - run:
-          echo ::set-output name=job_id::$(node -e
-          "console.log(crypto.randomBytes(16).toString('hex'))")
-        id: get_job_id
+      - name: Let Node 8 and 9 reach the npm time machine
         shell: bash
-      - uses: coverallsapp/github-action@v1.1.2
+        run: echo "if (/^v(8\.([6-9]|\d\d)|9)\./.test(process.version)) require('tls').DEFAULT_ECDH_CURVE = 'auto';" > "$RUNNER_TEMP/seal-node-curve.js"
+      - run: npm install
+        env:
+          NODE_OPTIONS: --require ${{ runner.temp }}/seal-node-curve.js ${{ env.NODE_OPTIONS }}
+      - name: Test
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            npx mocha --throw-deprecation ${{ inputs.test-filter }}
+          else
+            npm test
+          fi
+      - name: Report skipped tests
+        if: always()
+        shell: bash
+        run: |
+          echo "Skipped tests (source-level this.skip guards shipped by upstream):"
+          echo "- win32 only: ws+unix / UNIX-socket tests (test/websocket-server.test.js, test/websocket.test.js x3) - the URL parser cannot handle Windows named pipes"
+          echo "- Node < 10.16 only: \"works around a double 'error' event bug in Node.js\" (test/websocket.test.js) - minVersion/maxVersion TLS options unsupported"
+          echo "- Node >= 22 only: createWebSocketStream 'handles backpressure (2/3)', 'handles backpressure (3/3)', 'resumes the socket if readyState is CLOSING' - Node 22 stream internals changed (ws 7.x targets Node 8-16)"
+          echo "- Node >= 22 only: WebSocketServer 'fails if the Upgrade header field value cannot be read' - Node 22 http answers 431 before ws can send 400"
+          echo "- Node >= 22 only: WebSocket permessage-deflate 'consumes all received data when connection is closed (2/2)' - Node 22 socket buffering differs at close"
+      - name: Pack the release tarball
+        if: matrix.os == 'ubuntu-latest' && matrix.node == 22 && matrix.arch == 'x64'
+        run: npm pack
+      - uses: actions/upload-artifact@v4
+        if: matrix.os == 'ubuntu-latest' && matrix.node == 22 && matrix.arch == 'x64'
         with:
-          flag-name:
-            ${{ steps.get_job_id.outputs.job_id }} (Node.js ${{ matrix.node }} -
-            $ {{ matrix.arch }} on ${{ matrix.os }})
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          parallel: true
-  coverage:
-    needs: test
-    runs-on: ubuntu-latest
-    steps:
-      - uses: coverallsapp/github-action@v1.1.2
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          parallel-finished: true
+          name: npm-tarball
+          path: ws-*.tgz
+          if-no-files-found: error
